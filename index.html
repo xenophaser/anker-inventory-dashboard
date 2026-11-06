@@ -3,8 +3,29 @@
   Anker Warehouse — Inventory Management System
   ============================================================
   Author     : Sergio A. Romero
-  Version    : 3.9
-  Updated    : Oct 2026
+  Version    : 4.0
+  Updated    : Nov 2026
+
+  Changes v4.0 (on top of v3.9):
+  - Quantity-tracked (no-serial) SKUs now leave a real audit trail.
+      * Dispatching a no-serial SKU (e.g. PowerCore 10,000 x36) now logs the
+        balance in the message: "PowerCore 10,000 x36 (1624→1588)". The same
+        data is also stored machine-readable in activity_log.notes
+        (SKU|qty=36|before=1624|after=1588).
+      * The no-serial stock update is now guarded: it only applies if the
+        quantity in the database is still what this screen read. If someone
+        else changed it in the meantime, that item is NOT dispatched, it goes
+        back into the queue, and a warning is shown (before, it silently
+        overwrote the other change and the logged balance could be wrong).
+      * Editing a quantity with the pencil button now writes an activity_log
+        entry (type "adjust") with the old value, new value and difference,
+        using the live value from the database as "before". Before this,
+        manual quantity edits (the only way stock for these SKUs is loaded
+        or corrected) left no trace at all.
+      * Activity log filter has a new "Qty adjustments" option.
+  - Add / Import entries are now saved with type "add", so the existing
+      "Add / Import" filter in the Activity log actually finds them (they
+      were saved without a type before, so that filter always came up empty).
 
   Changes v3.9 (on top of v3.8):
   - Anker Prime 12,000mAh Power Bank 130W (A1335011): 242 of 254 units were
@@ -503,6 +524,7 @@ tbody tr:last-child td{border-bottom:none}
           <option value="dispatch">Dispatch</option>
           <option value="rma">RMA / Returns</option>
           <option value="add">Add / Import</option>
+          <option value="adjust">Qty adjustments</option>
         </select>
         <button class="btn sm gh" onclick="applyLogDateFilter()">Filter</button>
         <button class="btn sm gh" onclick="clearLogDateFilter()">Clear</button>
@@ -859,15 +881,32 @@ function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").repl
 function go(t){var tabs=["dispatch","inventory","rma","log"];document.querySelectorAll(".tab").forEach(function(b,i){b.classList.toggle("active",tabs[i]===t);});document.querySelectorAll(".sec").forEach(function(s){s.classList.remove("active");});document.getElementById("sec-"+t).classList.add("active");if(t==="inventory")renderInv();}
 function setDrill(el){drillSku=el.getAttribute("data-sku");drillSort="";renderInv();}
 function guardRet(el){var s=el.getAttribute("data-serial");guardAction(function(){document.getElementById("rma-sn").value=s;openM("m-rma");});}
-function openEditQty(skuCode, currentQty){
+async function openEditQty(skuCode, currentQty){
   var item=noSerialItems.find(function(i){return i.skuCode===skuCode;});
   if(!item)return;
-  var newQty=prompt(item.sku+"\nCurrent quantity: "+currentQty+"\n\nEnter new quantity:",currentQty);
-  if(newQty===null)return;
-  newQty=parseInt(newQty);
+  // v4.0: re-read the live quantity so the logged "before" value is the real one, not the cached one
+  var before=currentQty;
+  try{
+    var fresh=await sbGet("inventory","serial=eq."+encodeURIComponent(item.serial)+"&select=quantity");
+    if(Array.isArray(fresh)&&fresh.length&&fresh[0].quantity!=null)before=fresh[0].quantity;
+  }catch(e){console.error(e);}
+  var input=prompt(item.sku+"\nCurrent quantity: "+before+"\n\nEnter new quantity:",before);
+  if(input===null)return;
+  var newQty=parseInt(input,10);
   if(isNaN(newQty)||newQty<0){toast("Invalid quantity");return;}
-  sbPatch("inventory","serial=eq."+encodeURIComponent(item.serial),{quantity:newQty,updated_at:new Date().toISOString()})
-  .then(function(){toast("✓ Quantity updated to "+newQty);loadData();});
+  if(newQty===before){toast("No change");return;}
+  var now=new Date().toISOString();
+  var delta=newQty-before;
+  var short=item.sku.replace("Anker SOLIX ","").replace("Anker ","");
+  try{
+    await sbPatchRows("inventory","serial=eq."+encodeURIComponent(item.serial),{quantity:newQty,updated_at:now});
+    await sbPost("activity_log",{msg:"Qty adjusted: "+short+" ("+skuCode+"): "+before+" → "+newQty+" ("+(delta>0?"+":"")+delta+")",type:"adjust",notes:skuCode+"|before="+before+"|after="+newQty,ts:now});
+    toast("✓ Quantity updated to "+newQty);
+  }catch(e){
+    console.error(e);
+    toast("Error saving — check Inventory before retrying");
+  }
+  loadData();
 }
 function openEdit(sku,skuCode){document.getElementById("edit-orig-name").value=sku;document.getElementById("edit-name").value=sku;document.getElementById("edit-sku").value=skuCode;openM("m-edit");}
 function doEdit(){var orig=document.getElementById("edit-orig-name").value;var name=document.getElementById("edit-name").value.trim();var sku=document.getElementById("edit-sku").value.trim();if(!name&&!sku){toast("Enter a model name or SKU");return;}var now=new Date().toISOString();Promise.all([sbPatch("inventory","sku=eq."+encodeURIComponent(orig),{sku:name||sku,sku_code:sku,updated_at:now}),sbPost("activity_log",{msg:"Edited model: "+orig+" → "+(name||sku),ts:now})]).then(function(){closeM("m-edit");toast("Model updated ✓");loadData();});}
@@ -947,25 +986,37 @@ async function execDispatch(){
     }));
     var okSerials=results.filter(function(r){return r.changed;}).map(function(r){return r.serial;});
     var skipped=results.filter(function(r){return !r.changed;}).map(function(r){return r.serial;});
-    var nsDone=[];
+    var nsDone=[],nsConflict=[],nsNotes=[];
     for(var i=0;i<tdNS.length;i++){
       var q=tdNS[i];
       var item=noSerialItems.find(function(x){return x.skuCode===q.skuCode;});
       if(!item)continue;
-      var newQty=Math.max(0,item.quantity-q.qty);
-      await sbPatchRows("inventory","serial=eq."+encodeURIComponent(item.serial),{quantity:newQty,updated_at:now});
+      var before=item.quantity;
+      var newQty=Math.max(0,before-q.qty);
+      // v4.0: guarded update — only applies if the DB quantity is still what this screen read; otherwise someone else changed it and we do not overwrite
+      var nsRows=await sbPatchRows("inventory","serial=eq."+encodeURIComponent(item.serial)+"&quantity=eq."+before,{quantity:newQty,updated_at:now});
+      if(!nsRows.length){nsConflict.push(q);continue;}
+      q.before=before;q.after=newQty;
       nsDone.push(q);
+      nsNotes.push(q.skuCode+"|qty="+q.qty+"|before="+before+"|after="+newQty);
     }
-    var nsList=nsDone.map(function(q){return q.sku.replace("Anker SOLIX ","").replace("Anker ","")+" x"+q.qty;});
+    // v4.0: the balance (before→after) is part of the logged message
+    var nsList=nsDone.map(function(q){return q.sku.replace("Anker SOLIX ","").replace("Anker ","")+" x"+q.qty+" ("+q.before+"→"+q.after+")";});
     var allItems=[].concat(okSerials,nsList);
     if(allItems.length){
       var msg="Dispatched "+allItems.length+" item(s)"+(ref?" ["+ref+"]":"")+": "+allItems.join(", ");
-      await sbPost("activity_log",{msg:msg,type:"dispatch",ts:now});
+      await sbPost("activity_log",{msg:msg,type:"dispatch",notes:nsNotes.length?nsNotes.join("; "):null,ts:now});
     }
     if(skipped.length)await sbPost("activity_log",{msg:"Already dispatched (skipped): "+skipped.join(", "),ts:now});
     if(nf.length)await sbPost("activity_log",{msg:"Not found (skipped): "+nf.map(function(q){return q.serial;}).join(", "),ts:now});
     document.getElementById("ref").value="";
     toast(allItems.length?(allItems.length+" item(s) dispatched"+(skipped.length?" · "+skipped.length+" already dispatched, skipped":"")):"Nothing dispatched — already dispatched: "+skipped.join(", "));
+    // v4.0: items whose stock changed under us go back into the queue instead of being dispatched blindly
+    if(nsConflict.length){
+      nsConflict.forEach(function(q){queue.push(q);});
+      renderQ();
+      toast("⚠ Stock changed for "+nsConflict.map(function(q){return q.sku;}).join(", ")+" — NOT dispatched, review and retry");
+    }
     loadData();
   }catch(e){
     console.error(e);
@@ -1008,9 +1059,9 @@ function updateBulkReasonHint(){var r=document.getElementById("bulk-reason").val
 function updateBulkCount(){var l=document.getElementById("bulk-sn-txt").value.split("\n").map(function(x){return x.trim();}).filter(Boolean);var b=document.getElementById("bulk-sn-count");if(l.length){b.textContent=l.length+(l.length===1?" serial":" serials");b.style.display="inline-block";}else b.style.display="none";}
 function renderBulkPreview(){var lines=document.getElementById("bulk-sn-txt").value.split("\n").map(function(l){return l.trim().toUpperCase();}).filter(Boolean);var wrap=document.getElementById("bulk-preview-wrap");var preview=document.getElementById("bulk-preview");var btn=document.getElementById("bulk-submit-btn");if(!lines.length){wrap.style.display="none";btn.disabled=true;return;}wrap.style.display="block";var found=0,nf=0;var rows=lines.map(function(sn){var item=inv.find(function(i){return i.serial.toUpperCase()===sn;});if(item){found++;return "<div class='br-row found'><span class='br-icon'>&#10003;</span><span>"+esc(sn)+"</span><span class='br-model'>"+esc(item.sku)+"</span><span class='br-status'>"+esc(item.status)+"</span></div>";}else{nf++;return "<div class='br-row nf'><span class='br-icon'>&#10007;</span><span>"+esc(sn)+"</span><span class='br-model' style='color:var(--danger)'>not found</span></div>";}}).join("");preview.innerHTML=rows+"<div class='br-summary'><span class='ok'>&#10003; "+found+" found</span><span class='bad'>&#10007; "+nf+" not found</span></div>";btn.disabled=found===0;btn.textContent=found>0?"Log "+found+" return"+(found===1?"":"s"):"Log returns";}
 async function doBulkRMA(){var lines=document.getElementById("bulk-sn-txt").value.split("\n").map(function(l){return l.trim().toUpperCase();}).filter(Boolean);var reason=document.getElementById("bulk-reason").value;var notes=document.getElementById("bulk-notes").value.trim();var newStatus=RESTOCK_REASONS.indexOf(reason)>=0?"in-stock":"rma";var toProcess=lines.filter(function(sn){return inv.find(function(i){return i.serial.toUpperCase()===sn;});});if(!toProcess.length){toast("No valid serials");return;}document.getElementById("bulk-submit-btn").disabled=true;var now=new Date().toISOString();try{await Promise.all([...toProcess.map(function(sn){return sbPatch("inventory","serial=eq."+encodeURIComponent(sn),{status:newStatus,updated_at:now});}), ...toProcess.map(function(sn){var msg=newStatus==="in-stock"?"Returned to stock: "+sn+" — "+reason:(("RMA: "+sn+" — "+reason));return sbPost("activity_log",{msg:msg,type:"rma",serial:sn,reason:reason,notes:notes,ts:now});}),sbPost("activity_log",{msg:(newStatus==="in-stock"?"Bulk return":"Bulk RMA")+": "+toProcess.length+" — "+reason,type:"rma",ts:now})]);closeM("m-rma-bulk");toast("✓ "+toProcess.length+" unit"+(toProcess.length===1?"":"s")+(newStatus==="in-stock"?" returned to stock":" logged as RMA"));loadData();}catch(e){toast("Error saving");document.getElementById("bulk-submit-btn").disabled=false;}}
-function doImport(){var text=document.getElementById("import-txt").value;var defName=document.getElementById("import-sku").value.trim()||"Unknown";if(!text.trim()){toast("Nothing to import");return;}var lines=text.replace(/\r\n/g,"\n").replace(/\r/g,"\n").split("\n").map(function(l){return l.trim();}).filter(Boolean);var items=[],skipped=0;var existing={};inv.forEach(function(i){existing[i.serial.toUpperCase()]=true;});lines.forEach(function(line){var parts;if(line.indexOf("\t")>=0){parts=line.split("\t");}else{var sm=line.match(/^(.+?)\s{2,}(.+)$/);if(sm){parts=[sm[1],sm[2]];}else{parts=line.split(/[,;]+/);}}parts=parts.map(function(p){return p.trim();}).filter(Boolean);var name=defName,skuCode="",serial="";if(parts.length>=3){name=parts[0];skuCode=parts[1];serial=parts[2].toUpperCase();}else if(parts.length===2){name=parts[0];serial=parts[1].toUpperCase();}else if(parts.length===1){serial=parts[0].toUpperCase();}if(!serial||serial.length<5||existing[serial]){skipped++;return;}existing[serial]=true;items.push({serial:serial,sku:name,sku_code:skuCode,status:"in-stock",updated_at:new Date().toISOString()});});if(!items.length){toast("No new items ("+skipped+" skipped)");return;}var batches=[];for(var i=0;i<items.length;i+=500)batches.push(items.slice(i,i+500));var chain=Promise.resolve();batches.forEach(function(batch){chain=chain.then(function(){return fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify(batch)});});});chain.then(function(){return sbPost("activity_log",{msg:"Imported "+items.length+" items ("+skipped+" skipped)",ts:new Date().toISOString()});}).then(function(){closeM("m-import");document.getElementById("import-txt").value="";toast("Imported "+items.length+" items");loadData();});}
+function doImport(){var text=document.getElementById("import-txt").value;var defName=document.getElementById("import-sku").value.trim()||"Unknown";if(!text.trim()){toast("Nothing to import");return;}var lines=text.replace(/\r\n/g,"\n").replace(/\r/g,"\n").split("\n").map(function(l){return l.trim();}).filter(Boolean);var items=[],skipped=0;var existing={};inv.forEach(function(i){existing[i.serial.toUpperCase()]=true;});lines.forEach(function(line){var parts;if(line.indexOf("\t")>=0){parts=line.split("\t");}else{var sm=line.match(/^(.+?)\s{2,}(.+)$/);if(sm){parts=[sm[1],sm[2]];}else{parts=line.split(/[,;]+/);}}parts=parts.map(function(p){return p.trim();}).filter(Boolean);var name=defName,skuCode="",serial="";if(parts.length>=3){name=parts[0];skuCode=parts[1];serial=parts[2].toUpperCase();}else if(parts.length===2){name=parts[0];serial=parts[1].toUpperCase();}else if(parts.length===1){serial=parts[0].toUpperCase();}if(!serial||serial.length<5||existing[serial]){skipped++;return;}existing[serial]=true;items.push({serial:serial,sku:name,sku_code:skuCode,status:"in-stock",updated_at:new Date().toISOString()});});if(!items.length){toast("No new items ("+skipped+" skipped)");return;}var batches=[];for(var i=0;i<items.length;i+=500)batches.push(items.slice(i,i+500));var chain=Promise.resolve();batches.forEach(function(batch){chain=chain.then(function(){return fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify(batch)});});});chain.then(function(){return sbPost("activity_log",{msg:"Imported "+items.length+" items ("+skipped+" skipped)",type:"add",ts:new Date().toISOString()});}).then(function(){closeM("m-import");document.getElementById("import-txt").value="";toast("Imported "+items.length+" items");loadData();});}
 function updateSNCount(){var l=document.getElementById("add-sn-bulk").value.split("\n").map(function(x){return x.trim();}).filter(Boolean);var b=document.getElementById("add-sn-count");if(l.length){b.textContent=l.length+(l.length===1?" serial":" serials");b.style.display="inline-block";}else b.style.display="none";}
-function doAdd(){var name=document.getElementById("add-name").value.trim();var skuCode=document.getElementById("add-skucode").value.trim();var notes=document.getElementById("add-notes").value.trim();var rawLines=document.getElementById("add-sn-bulk").value.split("\n").map(function(l){return l.trim().toUpperCase();}).filter(Boolean);if(!name&&!skuCode){toast("Enter a model name or SKU");return;}var displayName=name||skuCode;var now=new Date().toISOString();var existing={};inv.forEach(function(i){existing[i.serial.toUpperCase()]=true;});if(!rawLines.length){var ph={serial:"NO-SN-"+displayName.replace(/\s+/g,"-").toUpperCase()+"-"+Date.now(),sku:displayName,sku_code:skuCode,status:"in-stock",notes:notes,updated_at:now};fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify([ph])}).then(function(){return sbPost("activity_log",{msg:"Added model: "+displayName,ts:now});}).then(function(){closeM("m-add");toast("Model added");loadData();});return;}var items=[],skipped=0,seen={};rawLines.forEach(function(sn){if(sn.length<5){skipped++;return;}if(existing[sn]||seen[sn]){skipped++;return;}seen[sn]=true;items.push({serial:sn,sku:displayName,sku_code:skuCode,status:"in-stock",notes:notes,updated_at:now});});if(!items.length){toast("All serials already exist ("+skipped+" skipped)");return;}var batches=[];for(var i=0;i<items.length;i+=500)batches.push(items.slice(i,i+500));var chain=Promise.resolve();batches.forEach(function(batch){chain=chain.then(function(){return fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify(batch)});});});chain.then(function(){return sbPost("activity_log",{msg:"Added "+items.length+" unit(s) — "+displayName+(skipped?" ("+skipped+" skipped)":""),ts:new Date().toISOString()});}).then(function(){closeM("m-add");document.getElementById("add-name").value="";document.getElementById("add-skucode").value="";document.getElementById("add-sn-bulk").value="";document.getElementById("add-notes").value="";document.getElementById("add-sn-count").style.display="none";toast(items.length+" unit(s) added"+(skipped?" ("+skipped+" skipped)":""));loadData();});}
+function doAdd(){var name=document.getElementById("add-name").value.trim();var skuCode=document.getElementById("add-skucode").value.trim();var notes=document.getElementById("add-notes").value.trim();var rawLines=document.getElementById("add-sn-bulk").value.split("\n").map(function(l){return l.trim().toUpperCase();}).filter(Boolean);if(!name&&!skuCode){toast("Enter a model name or SKU");return;}var displayName=name||skuCode;var now=new Date().toISOString();var existing={};inv.forEach(function(i){existing[i.serial.toUpperCase()]=true;});if(!rawLines.length){var ph={serial:"NO-SN-"+displayName.replace(/\s+/g,"-").toUpperCase()+"-"+Date.now(),sku:displayName,sku_code:skuCode,status:"in-stock",notes:notes,updated_at:now};fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify([ph])}).then(function(){return sbPost("activity_log",{msg:"Added model: "+displayName,type:"add",ts:now});}).then(function(){closeM("m-add");toast("Model added");loadData();});return;}var items=[],skipped=0,seen={};rawLines.forEach(function(sn){if(sn.length<5){skipped++;return;}if(existing[sn]||seen[sn]){skipped++;return;}seen[sn]=true;items.push({serial:sn,sku:displayName,sku_code:skuCode,status:"in-stock",notes:notes,updated_at:now});});if(!items.length){toast("All serials already exist ("+skipped+" skipped)");return;}var batches=[];for(var i=0;i<items.length;i+=500)batches.push(items.slice(i,i+500));var chain=Promise.resolve();batches.forEach(function(batch){chain=chain.then(function(){return fetch(SB_URL+"/rest/v1/inventory",{method:"POST",headers:Object.assign({},HEADERS,{"Prefer":"resolution=ignore-duplicates,return=minimal"}),body:JSON.stringify(batch)});});});chain.then(function(){return sbPost("activity_log",{msg:"Added "+items.length+" unit(s) — "+displayName+(skipped?" ("+skipped+" skipped)":""),type:"add",ts:new Date().toISOString()});}).then(function(){closeM("m-add");document.getElementById("add-name").value="";document.getElementById("add-skucode").value="";document.getElementById("add-sn-bulk").value="";document.getElementById("add-notes").value="";document.getElementById("add-sn-count").style.display="none";toast(items.length+" unit(s) added"+(skipped?" ("+skipped+" skipped)":""));loadData();});}
 function exportCSV(){var rows=[["Model","SKU","Serial","Status","Location","Updated","Ref","Notes"]].concat(inv.map(function(i){return[i.sku,i.skuCode||"",i.serial,i.status,i.location||"",i.updatedAt,i.ref||"",i.notes||""];}));var csv=rows.map(function(r){return r.map(function(c){return'"'+String(c).replace(/"/g,'""')+'"';}).join(",");}).join("\n");var a=document.createElement("a");a.href="data:text/csv;charset=utf-8,"+encodeURIComponent(csv);a.download="windmar_inventory_"+new Date().toISOString().slice(0,10)+".csv";a.click();}
 function openM(id){document.getElementById(id).classList.add("open");if(id==="m-add")document.getElementById("add-sn-count").style.display="none";if(id==="m-rma")updateReasonHint();}
 function closeM(id){document.getElementById(id).classList.remove("open");}
