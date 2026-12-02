@@ -35,10 +35,12 @@ export default async function handler(req, res) {
   const SB_URL = "https://sxwtqrxpqonyqkalcyuj.supabase.co";
   const SB_KEY = process.env.SUPABASE_KEY;
   if (!SB_KEY) return res.status(500).json({ error: 'Server misconfigured' });
+  // v4.1: legacy JWT keys (eyJ...) go in apikey + Authorization; new sb_secret_/sb_publishable_ keys are NOT JWTs and go in apikey only
+  const SB_AUTH = SB_KEY.startsWith('eyJ') ? { 'Authorization': `Bearer ${SB_KEY}` } : {};
   const SB_HEADERS = {
     'Content-Type': 'application/json',
     'apikey': SB_KEY,
-    'Authorization': `Bearer ${SB_KEY}`
+    ...SB_AUTH
   };
 
   // ── v3.4: session gate ─────────────────────────────────────
@@ -161,7 +163,7 @@ export default async function handler(req, res) {
     const pdfBuffer = Buffer.from(pdfBase64, 'base64');
     const uploadRes = await fetch(`${SB_URL}/storage/v1/object/almacen-recibos/${fileName}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/pdf', 'apikey': SB_KEY, 'Authorization': `Bearer ${SB_KEY}` },
+      headers: { 'Content-Type': 'application/pdf', 'apikey': SB_KEY, ...SB_AUTH },
       body: pdfBuffer
     });
     if (!uploadRes.ok) return res.status(500).json({ error: 'Upload failed' });
