@@ -6,7 +6,10 @@
 <title>Windmar · Anker Inventory</title>
 <!--
   Read-only inventory view (/inventory route).
-  Version: 3.9 (Oct 2026)
+  Version: 4.0 (Dec 2026)
+  v4.0: synced NO_SERIAL_SKUS with index.html — added the 11 Transfer Switch codes
+  (NJA10, NJB10-12, NJC7-9/12, NJD7-9). They were showing as 1 each here instead
+  of their real quantity because this file's list was missing them.
   NOTE: This file keeps its OWN copy of NO_SERIAL_SKUS, separate from the
   one in index.html. They have already drifted once (Oct 2026 — this file
   was missing 3 new no-serial SKU codes that had been added to index.html:
@@ -130,7 +133,7 @@ var HEADERS = {"Content-Type":"application/json","apikey":SB_KEY,"Authorization"
 // permanent (no physical serial exists on these units). A1336011 (Prime
 // 200W) and A1335011 (Prime 130W) both had their real serials collected
 // and were removed from this list in v3.8/v3.9.
-var NO_SERIAL_SKUS = ['A24V5011','A24V7011','A17U1111','A24U2011','A17U7111','A1263S12'];
+var NO_SERIAL_SKUS = ['A24V5011','A24V7011','A17U1111','A24U2011','A17U7111','A1263S12','NJB10','NJB11','NJB12','NJC12','NJD7','NJD8','NJD9','NJC7','NJC8','NJC9','NJA10'];
 function isNoSerial(skuCode){ return NO_SERIAL_SKUS.indexOf(skuCode) >= 0; }
 
 var inv = [];
