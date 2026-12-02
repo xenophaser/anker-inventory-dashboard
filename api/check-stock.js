@@ -10,10 +10,11 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: 'Server misconfigured — missing keys' });
   }
 
+  // legacy JWT keys (eyJ...) need Authorization; new sb_secret_ keys go in apikey only
   const SB_HEADERS = {
     'Content-Type': 'application/json',
     'apikey': SB_KEY,
-    'Authorization': `Bearer ${SB_KEY}`
+    ...(SB_KEY.startsWith('eyJ') ? { 'Authorization': `Bearer ${SB_KEY}` } : {})
   };
 
   try {
