@@ -273,11 +273,18 @@ export default async function handler(req, res) {
       const item = await tool_get_serial({ serial });
       if (!item) return { ok: false, error: `Serial ${serial} not found` };
       const loc = location ? String(location).trim().toUpperCase() : null;
+      if (loc && !/^[A-Z]{2,4}[0-9]{1,3}$/.test(loc)) return { ok: false, error: `'${loc}' is not a valid location format (expected letters + number, like NDA1 or NGA12)` };
+      let unused = false;
+      if (loc) {
+        const cr = await fetch(`${SB_URL}/rest/v1/inventory?location=eq.${encodeURIComponent(loc)}&select=serial&limit=1`, { headers: SB_HEADERS });
+        const cj = cr.ok ? await cr.json() : null;
+        unused = Array.isArray(cj) && cj.length === 0;
+      }
       const r = await fetch(`${SB_URL}/rest/v1/inventory?serial=eq.${encodeURIComponent(item.serial)}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=representation' }, body: JSON.stringify({ location: loc, updated_at: new Date().toISOString() }) });
       if (!r.ok) return { ok: false, error: `location update failed (${r.status})` };
       const rows = await r.json();
       if (!Array.isArray(rows) || !rows.length) return { ok: false, error: `No row changed for ${item.serial}` };
-      return { ok: true, serial: item.serial, location: loc };
+      return { ok: true, serial: item.serial, location: loc, note: unused ? 'No other unit was using this location before — confirm it is a real rack code.' : undefined };
     }
 
     // ── NEW: update_status — correct any status with audit note ──
@@ -384,6 +391,8 @@ HONESTY (most important):
 - NEVER say you did, changed, moved, dispatched, added or corrected anything unless a tool result IN THIS TURN returned ok:true for it. Past messages in the chat do not count.
 - If a tool returns ok:false or an error, tell the user exactly what failed. Do not claim success.
 - If the request needs something none of your tools can do (adding new units or items, editing a dispatch record, changing quantities of bulk/no-serial items, deleting rows), say plainly that you cannot do that from chat and the user must do it in the app. Do not pretend.
+- If you did NOT call a tool this turn, say so plainly ("I did not run anything"). NEVER blame a tool, the system or a validation for a failure unless a tool result with an error appears IN THIS TURN.
+- Earlier refusals or failures in the chat history are NOT binding. When the user asks for a change, call the tool now and report its real result.
 - For several units, call the tool once per unit, then report how many succeeded and which failed.
 
 RULES:
@@ -393,7 +402,7 @@ RULES:
 - If asked about past corrections, use get_activity_log with type='correction'.
 
 Model shortcuts: C300X=A1723111, F2600=A1781111, F3800=F3800Plus, 400W=solar panel, 200W, BP2600, BP3800, ATS=Home Power Panel, GIA=Generator Input Adapter, EverFrost.
-Location codes: NDC3-NDC8, NDB3-NDB8, NCA1-NCA7, NAA1, NAB1-NAB2, NAC1, NAC3.
+Locations are free-form rack codes: 2-4 letters followed by a number (examples: NDA1, NBD2, NDC3, NGA12). The rack list changes over time, so NEVER refuse or question a location because it is not in an example list — just call update_location with the code the user gave. The tool result tells you if the code was valid and whether any other unit already uses it.
 Use sku_name with short names — never ask for full model names.
 Always use exact_total_in_database for counts. Respond in the user's language (Spanish or English).`;
 
@@ -402,6 +411,8 @@ Always use exact_total_in_database for counts. Respond in the user's language (S
     // v4.1: the API requires the first message to be from the user
     while (messages.length > 1 && messages[0].role !== 'user') messages.shift();
     const MAX_ROUNDS = 8;
+    // v4.1: if the message is a request to change data, force a tool call on the first round so the model cannot just answer in words
+    const ACTION_RE = /\b(mueve|mover|mu[eé]velo|cambia|cambiar|corrige|corregir|despacha|despachar|marca|m[aá]rcalo|devuelve|devolver|regresa|regresar|asigna|asignar|ubica|dispatch|move|change|correct|update|set|return|assign)\b/i;
     const WRITE_TOOLS = ['dispatch_unit', 'log_return', 'update_status', 'update_location'];
     let finalReply = '', commandCount = 0, writes = 0, finished = false;
     const actions = [];
@@ -412,7 +423,7 @@ Always use exact_total_in_database for counts. Respond in the user's language (S
         aiRes = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-          body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 2048, system: SYSTEM, tools: TOOLS, messages })
+          body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 2048, system: SYSTEM, tools: TOOLS, tool_choice: (i === 0 && ACTION_RE.test(String(message || ''))) ? { type: 'any' } : { type: 'auto' }, messages })
         });
         aiData = await aiRes.json();
       } catch (e) { finalReply = 'AI connection error: ' + e.message; finished = true; break; }
