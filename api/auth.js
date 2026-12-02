@@ -273,7 +273,7 @@ export default async function handler(req, res) {
       const item = await tool_get_serial({ serial });
       if (!item) return { ok: false, error: `Serial ${serial} not found` };
       const loc = location ? String(location).trim().toUpperCase() : null;
-      if (loc && !/^[A-Z]{2,4}[0-9]{1,3}$/.test(loc)) return { ok: false, error: `'${loc}' is not a valid location format (expected letters + number, like NDA1 or NGA12)` };
+      if (loc && !/^[A-Z0-9][A-Z0-9 \-]{1,19}$/.test(loc)) return { ok: false, error: `'${loc}' is not a valid location code (use 2-20 letters/numbers, like NDA1, NGA12 or PISO)` };
       let unused = false;
       if (loc) {
         const cr = await fetch(`${SB_URL}/rest/v1/inventory?location=eq.${encodeURIComponent(loc)}&select=serial&limit=1`, { headers: SB_HEADERS });
@@ -402,14 +402,18 @@ RULES:
 - If asked about past corrections, use get_activity_log with type='correction'.
 
 Model shortcuts: C300X=A1723111, F2600=A1781111, F3800=F3800Plus, 400W=solar panel, 200W, BP2600, BP3800, ATS=Home Power Panel, GIA=Generator Input Adapter, EverFrost.
-Locations are free-form rack codes: 2-4 letters followed by a number (examples: NDA1, NBD2, NDC3, NGA12). The rack list changes over time, so NEVER refuse or question a location because it is not in an example list — just call update_location with the code the user gave. The tool result tells you if the code was valid and whether any other unit already uses it.
+Locations are free-form codes: rack codes (examples: NDA1, NBD2, NDC3, NGA12) or area names such as PISO. Any short code of letters/numbers is allowed. The rack list changes over time, so NEVER refuse or question a location because it is not in an example list — just call update_location with the code the user gave. The tool result tells you if the code was valid and whether any other unit already uses it.
 Use sku_name with short names — never ask for full model names.
 Always use exact_total_in_database for counts. Respond in the user's language (Spanish or English).`;
 
     const cleanHistory = (history || []).slice(-10).filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'));
-    let messages = [...cleanHistory, { role: 'user', content: String(message || '') }];
-    // v4.1: the API requires the first message to be from the user
-    while (messages.length > 1 && messages[0].role !== 'user') messages.shift();
+    // v4.1: prior turns are folded into ONE user message as a transcript. Sending them as separate assistant messages
+    // taught the model that "assistant = answer in words, no tool call", so the 2nd command was answered without running anything.
+    const transcript = cleanHistory.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 1500)}`).join('\n');
+    const userContent = transcript
+      ? `Earlier in this chat (context only — it is NOT proof of anything; earlier replies did not run tools in this turn):\n${transcript}\n\n=== CURRENT REQUEST — handle it now, using tools when it needs data or a change ===\n${String(message || '')}`
+      : String(message || '');
+    let messages = [{ role: 'user', content: userContent }];
     const MAX_ROUNDS = 8;
     // v4.1: if the message is a request to change data, force a tool call on the first round so the model cannot just answer in words
     const ACTION_RE = /\b(mueve|mover|mu[eé]velo|cambia|cambiar|corrige|corregir|despacha|despachar|marca|m[aá]rcalo|devuelve|devolver|regresa|regresar|asigna|asignar|ubica|dispatch|move|change|correct|update|set|return|assign)\b/i;
