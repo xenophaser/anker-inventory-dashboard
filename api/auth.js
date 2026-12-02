@@ -70,11 +70,16 @@ export default async function handler(req, res) {
     { const deny = needSession(); if (deny) return res.status(deny.status).json({ ok: false, error: deny.error }); }
     if (String(session.uid) !== String(userId)) return res.status(403).json({ ok: false, error: 'You can only change your own PIN' });
     if (!userId || !currentPin || !newPin) return res.status(400).json({ ok: false, error: 'Missing fields' });
-    if (newPin.length < 4) return res.status(400).json({ ok: false, error: 'PIN must be at least 4 digits' });
-    const r = await fetch(`${SB_URL}/rest/v1/users?id=eq.${userId}&select=pin`, { headers: SB_HEADERS });
+    if (!/^\d{4}$/.test(String(newPin))) return res.status(400).json({ ok: false, error: 'PIN must be exactly 4 digits' });
+    const r = await fetch(`${SB_URL}/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=pin`, { headers: SB_HEADERS });
     const users = await r.json();
-    if (!users.length || users[0].pin !== currentPin) return res.status(401).json({ ok: false, error: 'Current PIN incorrect' });
-    await fetch(`${SB_URL}/rest/v1/users?id=eq.${userId}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=minimal' }, body: JSON.stringify({ pin: newPin }) });
+    if (!Array.isArray(users) || !users.length || users[0].pin !== currentPin) return res.status(401).json({ ok: false, error: 'Current PIN incorrect' });
+    // v4.1: verify the database really saved the new PIN (an empty result = blocked/no row, previously reported as success)
+    const up = await fetch(`${SB_URL}/rest/v1/users?id=eq.${encodeURIComponent(userId)}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=representation' }, body: JSON.stringify({ pin: String(newPin) }) });
+    if (!up.ok) return res.status(500).json({ ok: false, error: `Database rejected the PIN change (${up.status})` });
+    const upRows = await up.json();
+    if (!Array.isArray(upRows) || !upRows.length) return res.status(500).json({ ok: false, error: 'PIN was NOT saved — the database blocked the update (check SUPABASE_KEY is the service_role key / RLS on users)' });
+    if (String(upRows[0].pin) !== String(newPin)) return res.status(500).json({ ok: false, error: 'PIN was NOT saved — the stored value did not change' });
     return res.status(200).json({ ok: true });
   }
 
@@ -87,7 +92,11 @@ export default async function handler(req, res) {
     const r = await fetch(`${SB_URL}/rest/v1/users?id=eq.${adminId}&select=pin,role`, { headers: SB_HEADERS });
     const admins = await r.json();
     if (!admins.length || admins[0].pin !== adminPin || admins[0].role !== 'admin') return res.status(401).json({ ok: false, error: 'Admin auth failed' });
-    await fetch(`${SB_URL}/rest/v1/users?id=eq.${targetUserId}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=minimal' }, body: JSON.stringify({ pin: newPin }) });
+    if (!/^\d{4}$/.test(String(newPin))) return res.status(400).json({ ok: false, error: 'PIN must be exactly 4 digits' });
+    const up = await fetch(`${SB_URL}/rest/v1/users?id=eq.${encodeURIComponent(targetUserId)}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=representation' }, body: JSON.stringify({ pin: String(newPin) }) });
+    if (!up.ok) return res.status(500).json({ ok: false, error: `Database rejected the PIN reset (${up.status})` });
+    const upRows = await up.json();
+    if (!Array.isArray(upRows) || !upRows.length) return res.status(500).json({ ok: false, error: 'PIN was NOT saved — the database blocked the update or the user was not found' });
     return res.status(200).json({ ok: true });
   }
 
@@ -200,6 +209,7 @@ export default async function handler(req, res) {
         p.append('limit', '1000'); p.append('offset', String(offset));
         const r = await fetch(`${SB_URL}/rest/v1/inventory?${p}`, { headers: SB_HEADERS });
         const rows = await r.json();
+        if (!r.ok || !Array.isArray(rows)) return { ok: false, error: `inventory query failed (${r.status})` };
         allRows = allRows.concat(rows);
         if (rows.length < 1000) break;
         offset += 1000;
@@ -260,8 +270,12 @@ export default async function handler(req, res) {
     async function tool_update_location({ serial, location }) {
       const item = await tool_get_serial({ serial });
       if (!item) return { ok: false, error: `Serial ${serial} not found` };
-      await fetch(`${SB_URL}/rest/v1/inventory?serial=eq.${encodeURIComponent(serial)}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=minimal' }, body: JSON.stringify({ location: location || null }) });
-      return { ok: true, serial, location: location || null };
+      const loc = location ? String(location).trim().toUpperCase() : null;
+      const r = await fetch(`${SB_URL}/rest/v1/inventory?serial=eq.${encodeURIComponent(item.serial)}`, { method: 'PATCH', headers: { ...SB_HEADERS, 'Prefer': 'return=representation' }, body: JSON.stringify({ location: loc, updated_at: new Date().toISOString() }) });
+      if (!r.ok) return { ok: false, error: `location update failed (${r.status})` };
+      const rows = await r.json();
+      if (!Array.isArray(rows) || !rows.length) return { ok: false, error: `No row changed for ${item.serial}` };
+      return { ok: true, serial: item.serial, location: loc };
     }
 
     // ── NEW: update_status — correct any status with audit note ──
@@ -357,16 +371,22 @@ export default async function handler(req, res) {
       }
     ];
 
-    const SYSTEM = `You are an inventory assistant for Windmar's Anker warehouse in Puerto Rico. You have full authority to make corrections directly — never tell the user to contact someone else or that you can't do something when you have the tools to do it.
+    const SYSTEM = `You are an inventory assistant for Windmar's Anker warehouse in Puerto Rico. You have full authority to make corrections directly with your tools.
 
 TOOLS AUTHORITY:
 - update_status: use this to correct any wrong status, including RMA → dispatched, dispatched → in-stock, etc. Always provide a clear reason.
 - dispatch_unit: only for in-stock units going out. If the unit is already dispatched or RMA but status is wrong, use update_status instead.
 - log_return: for actual returns and RMA logging.
 
+HONESTY (most important):
+- NEVER say you did, changed, moved, dispatched, added or corrected anything unless a tool result IN THIS TURN returned ok:true for it. Past messages in the chat do not count.
+- If a tool returns ok:false or an error, tell the user exactly what failed. Do not claim success.
+- If the request needs something none of your tools can do (adding new units or items, editing a dispatch record, changing quantities of bulk/no-serial items, deleting rows), say plainly that you cannot do that from chat and the user must do it in the app. Do not pretend.
+- For several units, call the tool once per unit, then report how many succeeded and which failed.
+
 RULES:
 - If a unit's status is wrong (e.g. shows RMA but was actually delivered), correct it immediately with update_status and a reason.
-- Never suggest contacting "the systems team" or say you lack permission — you have all necessary tools.
+- Never suggest contacting "the systems team" or say you lack permission when a tool exists for the job.
 - All corrections are permanently logged in the audit trail.
 - If asked about past corrections, use get_activity_log with type='correction'.
 
@@ -375,22 +395,32 @@ Location codes: NDC3-NDC8, NDB3-NDB8, NCA1-NCA7, NAA1, NAB1-NAB2, NAC1, NAC3.
 Use sku_name with short names — never ask for full model names.
 Always use exact_total_in_database for counts. Respond in the user's language (Spanish or English).`;
 
-    const cleanHistory = (history || []).slice(-10).filter(m => typeof m.content === 'string');
-    let messages = [...cleanHistory, { role: 'user', content: message }];
-    let finalReply = '', commandCount = 0;
+    const cleanHistory = (history || []).slice(-10).filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'));
+    let messages = [...cleanHistory, { role: 'user', content: String(message || '') }];
+    // v4.1: the API requires the first message to be from the user
+    while (messages.length > 1 && messages[0].role !== 'user') messages.shift();
+    const MAX_ROUNDS = 8;
+    const WRITE_TOOLS = ['dispatch_unit', 'log_return', 'update_status', 'update_location'];
+    let finalReply = '', commandCount = 0, writes = 0, finished = false;
+    const actions = [];
 
-    for (let i = 0; i < 5; i++) {
-      const aiRes = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 1024, system: SYSTEM, tools: TOOLS, messages })
-      });
-      const aiData = await aiRes.json();
-      messages.push({ role: 'assistant', content: aiData.content });
-      if (aiData.stop_reason === 'end_turn') {
-        finalReply = aiData.content.find(b => b.type === 'text')?.text || 'Done.';
-        break;
+    for (let i = 0; i < MAX_ROUNDS; i++) {
+      let aiRes, aiData;
+      try {
+        aiRes = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+          body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 2048, system: SYSTEM, tools: TOOLS, messages })
+        });
+        aiData = await aiRes.json();
+      } catch (e) { finalReply = 'AI connection error: ' + e.message; finished = true; break; }
+      if (!aiRes.ok || !Array.isArray(aiData.content)) {
+        finalReply = 'AI error: ' + ((aiData && aiData.error && aiData.error.message) || aiRes.status);
+        finished = true; break;
       }
+      messages.push({ role: 'assistant', content: aiData.content });
+      const text = aiData.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+
       if (aiData.stop_reason === 'tool_use') {
         const toolResults = [];
         for (const block of aiData.content) {
@@ -407,18 +437,27 @@ Always use exact_total_in_database for counts. Respond in the user's language (S
               case 'update_status':         result = await tool_update_status(block.input); break;
               case 'update_location':       result = await tool_update_location(block.input); break;
               case 'get_activity_log':      result = await tool_get_activity_log(block.input); break;
-              default: result = { error: `Unknown tool: ${block.name}` };
+              default: result = { ok: false, error: `Unknown tool: ${block.name}` };
             }
-          } catch (e) { result = { error: e.message }; }
-          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(result) });
+          } catch (e) { result = { ok: false, error: e.message }; }
+          const isWrite = WRITE_TOOLS.includes(block.name);
+          const okRes = !(result && (result.error || result.ok === false));
+          if (isWrite && result && result.ok === true) writes++;
+          actions.push({ tool: block.name, write: isWrite, ok: okRes, serial: (block.input && block.input.serial) || undefined, error: okRes ? undefined : (result && result.error) || 'failed' });
+          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: JSON.stringify(result === undefined ? null : result) });
         }
         messages.push({ role: 'user', content: toolResults });
         continue;
       }
-      finalReply = 'Unexpected response.';
-      break;
+      if (aiData.stop_reason === 'end_turn' || aiData.stop_reason === 'stop_sequence') { finalReply = text; finished = true; break; }
+      if (aiData.stop_reason === 'max_tokens') { finalReply = (text ? text + '\n\n' : '') + '(The reply was cut off — ask again with fewer units at a time.)'; finished = true; break; }
+      finalReply = text || 'Unexpected response from the AI (' + aiData.stop_reason + ').'; finished = true; break;
     }
-    return res.status(200).json({ reply: finalReply || 'Done.', commandCount });
+
+    const failed = actions.filter(a => a.write && !a.ok).length;
+    if (!finished) finalReply = `I hit the step limit (${MAX_ROUNDS}) before finishing. Changes saved so far: ${writes}${failed ? `, failed: ${failed}` : ''}. Check the Activity log, then ask me to continue with the remaining units.`;
+    if (!finalReply) finalReply = actions.length ? `(No text reply. Tool calls: ${commandCount}, changes saved: ${writes}.)` : '(The AI returned no reply.)';
+    return res.status(200).json({ reply: finalReply, commandCount, writes, failed, actions });
   }
 
   return res.status(400).json({ error: 'Unknown action' });
