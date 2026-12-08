@@ -198,9 +198,12 @@ export default async function handler(req, res) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) return res.status(500).json({ error: 'AI not configured' });
 
+    // v4.1: a row can hold several units (bulk / no-serial items keep their count in `quantity`). Units = quantity, defaulting to 1 for serialized rows.
+    const unitsOf = (row) => (row.quantity === null || row.quantity === undefined) ? 1 : (Number(row.quantity) || 0);
+
     async function tool_get_inventory({ sku_code, sku_name, status, location }) {
       const baseParams = new URLSearchParams();
-      baseParams.append('select', 'serial,sku,sku_code,status,location');
+      baseParams.append('select', 'serial,sku,sku_code,status,location,quantity');
       if (sku_code) baseParams.append('sku_code', `eq.${sku_code}`);
       if (sku_name) baseParams.append('sku', `ilike.*${sku_name}*`);
       if (status)   baseParams.append('status', `eq.${status}`);
@@ -217,15 +220,18 @@ export default async function handler(req, res) {
         offset += 1000;
         if (offset > 10000) break;
       }
+      const totalUnits = allRows.reduce((a, row) => a + unitsOf(row), 0);
       if (allRows.length > 50) {
         const byStatus = {}, byLocation = {};
         for (const row of allRows) {
-          byStatus[row.status] = (byStatus[row.status] || 0) + 1;
-          if (row.location) byLocation[row.location] = (byLocation[row.location] || 0) + 1;
+          const u = unitsOf(row);
+          byStatus[row.status] = (byStatus[row.status] || 0) + u;
+          if (row.location) byLocation[row.location] = (byLocation[row.location] || 0) + u;
         }
-        return { exact_total_in_database: allRows.length, by_status: byStatus, by_location: byLocation };
+        return { exact_total_in_database: totalUnits, rows_matched: allRows.length, by_status: byStatus, by_location: byLocation };
       }
-      return allRows;
+      // small result: list the rows. A row with quantity > 1 is a bulk item (no serials) holding that many units.
+      return { exact_total_in_database: totalUnits, rows_matched: allRows.length, rows: allRows };
     }
 
     // v3.3: guarded inventory update — only changes the row if guardQuery still holds; returns true if a row actually changed
@@ -325,14 +331,23 @@ export default async function handler(req, res) {
     }
 
     async function tool_get_inventory_summary() {
-      const r = await fetch(`${SB_URL}/rest/v1/inventory?select=sku,sku_code,status&limit=5000`, { headers: SB_HEADERS });
-      const rows = await r.json();
+      let rows = [], offset = 0;
+      while (true) {
+        const r = await fetch(`${SB_URL}/rest/v1/inventory?select=sku,sku_code,status,quantity&limit=1000&offset=${offset}`, { headers: SB_HEADERS });
+        const page = await r.json();
+        if (!r.ok || !Array.isArray(page)) return { ok: false, error: `inventory query failed (${r.status})` };
+        rows = rows.concat(page);
+        if (page.length < 1000) break;
+        offset += 1000;
+        if (offset > 20000) break;
+      }
       const models = {};
       for (const row of rows) {
+        const u = unitsOf(row);
         if (!models[row.sku]) models[row.sku] = { sku_code: row.sku_code || '', in_stock: 0, dispatched: 0, rma: 0 };
-        if (row.status === 'in-stock') models[row.sku].in_stock++;
-        else if (row.status === 'dispatched') models[row.sku].dispatched++;
-        else if (row.status === 'rma') models[row.sku].rma++;
+        if (row.status === 'in-stock') models[row.sku].in_stock += u;
+        else if (row.status === 'dispatched') models[row.sku].dispatched += u;
+        else if (row.status === 'rma') models[row.sku].rma += u;
       }
       return Object.entries(models).map(([sku, d]) => ({ model: sku, sku_code: d.sku_code, ...d }));
     }
@@ -404,7 +419,7 @@ RULES:
 Model shortcuts: C300X=A1723111, F2600=A1781111, F3800=F3800Plus, 400W=solar panel, 200W, BP2600, BP3800, ATS=Home Power Panel, GIA=Generator Input Adapter, EverFrost.
 Locations are free-form codes: rack codes (examples: NDA1, NBD2, NDC3, NGA12) or area names such as PISO. Any short code of letters/numbers is allowed. The rack list changes over time, so NEVER refuse or question a location because it is not in an example list — just call update_location with the code the user gave. The tool result tells you if the code was valid and whether any other unit already uses it.
 Use sku_name with short names — never ask for full model names.
-Always use exact_total_in_database for counts. Respond in the user's language (Spanish or English).`;
+Always use exact_total_in_database for counts. It already counts UNITS: bulk items (transfer switches, cables, PowerCore…) are a single row whose quantity field is how many units exist, so never count rows yourself; a row with quantity 40 is 40 units. Respond in the user's language (Spanish or English).`;
 
     const cleanHistory = (history || []).slice(-10).filter(m => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'));
     // v4.1: prior turns are folded into ONE user message as a transcript. Sending them as separate assistant messages
