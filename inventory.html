@@ -7,6 +7,7 @@
 <!--
   Read-only inventory view (/inventory route).
   Version: 4.0 (Dec 2026)
+  v4.1: bulk items now come from the DB flag inventory.is_bulk, so the two files can no longer drift apart (NO_SERIAL_SKUS copy removed).
   v4.1: Supabase key switched to sb_publishable_ (legacy keys retire early 2027).
   v4.0: synced NO_SERIAL_SKUS with index.html — added the 11 Transfer Switch codes
   (NJA10, NJB10-12, NJC7-9/12, NJD7-9). They were showing as 1 each here instead
@@ -131,13 +132,9 @@ var SB_KEY = "sb_publishable_GcNpfiTWoNgkRmAbXM_X2w_RDcGM18R";
 var SB_AUTH = SB_KEY.indexOf("eyJ")===0 ? {"Authorization":"Bearer "+SB_KEY} : {};
 var HEADERS = Object.assign({"Content-Type":"application/json","apikey":SB_KEY},SB_AUTH);
 
-// Kept in sync with index.html's NO_SERIAL_SKUS (see note at top of file).
-// A1263S12 (PowerCore 10,000) is the only remaining no-serial SKU, and it's
-// permanent (no physical serial exists on these units). A1336011 (Prime
-// 200W) and A1335011 (Prime 130W) both had their real serials collected
-// and were removed from this list in v3.8/v3.9.
-var NO_SERIAL_SKUS = ['A24V5011','A24V7011','A17U1111','A24U2011','A17U7111','A1263S12','NJB10','NJB11','NJB12','NJC12','NJD7','NJD8','NJD9','NJC7','NJC8','NJC9','NJA10'];
-function isNoSerial(skuCode){ return NO_SERIAL_SKUS.indexOf(skuCode) >= 0; }
+// v4.1: bulk (no-serial) items are flagged in the database (inventory.is_bulk = true) — this file no longer keeps its own SKU list.
+// Until the column exists, a row with quantity > 1 is treated as bulk.
+function isBulkRow(x){ return x.is_bulk === true || (x.is_bulk === undefined && Number(x.quantity) > 1); }
 
 var inv = [];
 var noSerialItems = [];
@@ -172,9 +169,9 @@ function loadData() {
   setSyncStatus("syncing", "loading...");
   fetchAllInventory()
     .then(function(rows) {
-      noSerialItems = rows.filter(function(x){ return isNoSerial(x.sku_code||""); })
+      noSerialItems = rows.filter(function(x){ return isBulkRow(x); })
         .map(function(x){ return {sku:x.sku, skuCode:x.sku_code||"", quantity:x.quantity||0}; });
-      inv = rows.filter(function(x){ return !isNoSerial(x.sku_code||""); })
+      inv = rows.filter(function(x){ return !isBulkRow(x); })
         .map(function(x) {
           return {serial:x.serial, sku:x.sku, skuCode:x.sku_code||"", status:x.status,
                   location:x.location||"", updatedAt:x.updated_at};
