@@ -13,6 +13,7 @@
     - AI history is tagged when no tools ran, so the model stops claiming past actions
     - Supabase key: now the sb_publishable_ key (legacy eyJ anon key retires early 2027); Authorization header only sent for legacy keys
     - Session survives F5 (sessionStorage, 11h), ↻ refresh button, auto-refresh every 60s when idle, Log out button in Account
+    - Bulk / no-serial items now come from the database flag inventory.is_bulk (single source of truth); NO_SERIAL_SKUS list removed
     - Server (api/auth.js): PIN change verified against the DB, AI step limit 8, honest failures, writes count
     - PIN change: input limited to 4 digits (login keypad accepts only 4), clearer errors
 
@@ -696,8 +697,9 @@ var HEADERS = Object.assign({"Content-Type":"application/json","apikey":SB_KEY},
 var inv=[],log=[],queue=[],sf="",sq="",sloc="",sdateFrom="",sdateTo="",drillSku=null,drillSort="";
 var rmaIncoming=[],rmaShipments=[];
 var RESTOCK_REASONS=["No cambio","Re coordinado","Cancelado","Back to stock"];
-var NO_SERIAL_SKUS=['A24V5011','A24V7011','A17U1111','A24U2011','A17U7111','A1263S12','NJB10','NJB11','NJB12','NJC12','NJD7','NJD8','NJD9','NJC7','NJC8','NJC9','NJA10'];
-function isNoSerial(skuCode){return NO_SERIAL_SKUS.indexOf(skuCode)>=0;}
+// v4.1: bulk (no-serial) items are flagged in the database (inventory.is_bulk = true) — no hard-coded SKU list any more.
+// Until the column exists, a row with quantity > 1 is treated as bulk.
+function isBulkRow(x){return x.is_bulk===true||(x.is_bulk===undefined&&Number(x.quantity)>1);}
 var noSerialItems=[];
 
 var SESSION_KEY="wm_edit_unlocked",pendingAction=null;
@@ -737,8 +739,8 @@ function loadData(){
   Promise.all([fetchAllInventory(),sbGet("activity_log","order=ts.desc&limit=300"),sbGet("rma_incoming","order=received_at.desc&limit=500"),sbGet("rma_shipments","order=shipped_at.desc&limit=100")])
   .then(function(r){
     var allRows=r[0];
-    noSerialItems=allRows.filter(function(x){return isNoSerial(x.sku_code||"");}).map(function(x){return{serial:x.serial,sku:x.sku,skuCode:x.sku_code||"",status:x.status,quantity:x.quantity||0,location:x.location||"",updatedAt:x.updated_at};});
-    inv=allRows.filter(function(x){return !isNoSerial(x.sku_code||"");}).map(function(x){return{serial:x.serial,sku:x.sku,skuCode:x.sku_code||"",status:x.status,ref:x.ref||"",notes:x.notes||"",location:x.location||"",updatedAt:x.updated_at};});
+    noSerialItems=allRows.filter(function(x){return isBulkRow(x);}).map(function(x){return{serial:x.serial,sku:x.sku,skuCode:x.sku_code||"",status:x.status,quantity:x.quantity||0,location:x.location||"",updatedAt:x.updated_at};});
+    inv=allRows.filter(function(x){return !isBulkRow(x);}).map(function(x){return{serial:x.serial,sku:x.sku,skuCode:x.sku_code||"",status:x.status,ref:x.ref||"",notes:x.notes||"",location:x.location||"",updatedAt:x.updated_at};});
     log=r[1].map(function(x){return{ts:x.ts,msg:x.msg,type:x.type||"",serial:x.serial||"",reason:x.reason||"",notes:x.notes||""};});
     rmaIncoming=r[2];rmaShipments=r[3];
     setSyncStatus("ok",(inv.length+noSerialItems.reduce(function(a,i){return a+i.quantity;},0))+" units");render();
