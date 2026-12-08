@@ -7,6 +7,7 @@
 <!--
   Read-only inventory view (/inventory route).
   Version: 4.0 (Dec 2026)
+  v4.1: Supabase key switched to sb_publishable_ (legacy keys retire early 2027).
   v4.0: synced NO_SERIAL_SKUS with index.html — added the 11 Transfer Switch codes
   (NJA10, NJB10-12, NJC7-9/12, NJD7-9). They were showing as 1 each here instead
   of their real quantity because this file's list was missing them.
@@ -125,8 +126,10 @@ tbody tr:last-child td{border-bottom:none}
 
 <script>
 var SB_URL = "https://sxwtqrxpqonyqkalcyuj.supabase.co";
-var SB_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN4d3RxcnhwcW9ueXFrYWxjeXVqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc2NTQxMzQsImV4cCI6MjA5MzIzMDEzNH0.PXiX55-3lhwAf5rSoUPl3A2b5PgThjRw5oNBd50IC9E";
-var HEADERS = {"Content-Type":"application/json","apikey":SB_KEY,"Authorization":"Bearer "+SB_KEY};
+var SB_KEY = "sb_publishable_GcNpfiTWoNgkRmAbXM_X2w_RDcGM18R";
+// v4.1: new sb_publishable_ keys are not JWTs: send them in apikey only (legacy eyJ keys also need Authorization)
+var SB_AUTH = SB_KEY.indexOf("eyJ")===0 ? {"Authorization":"Bearer "+SB_KEY} : {};
+var HEADERS = Object.assign({"Content-Type":"application/json","apikey":SB_KEY},SB_AUTH);
 
 // Kept in sync with index.html's NO_SERIAL_SKUS (see note at top of file).
 // A1263S12 (PowerCore 10,000) is the only remaining no-serial SKU, and it's
