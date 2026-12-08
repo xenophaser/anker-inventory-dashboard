@@ -12,6 +12,7 @@
     - AI panel: empty replies no longer shown as "Done."
     - AI history is tagged when no tools ran, so the model stops claiming past actions
     - Supabase key: now the sb_publishable_ key (legacy eyJ anon key retires early 2027); Authorization header only sent for legacy keys
+    - Session survives F5 (sessionStorage, 11h), ↻ refresh button, auto-refresh every 60s when idle, Log out button in Account
     - Server (api/auth.js): PIN change verified against the DB, AI step limit 8, honest failures, writes count
     - PIN change: input limited to 4 digits (login keypad accepts only 4), clearer errors
 
@@ -408,6 +409,7 @@ tbody tr:last-child td{border-bottom:none}
   <div class="logo"><img src="logo.png" alt="Windmar Home" class="logo-img" onerror="this.style.display='none'"/><span class="logo-sep"></span>ANKER WAREHOUSE</div>
   <div class="hdr-btns">
     <div id="sync-indicator"><div id="sync-dot"></div><span id="sync-label">connecting...</span></div>
+    <button id="refresh-btn" class="lock-badge" onclick="manualRefresh()" title="Refresh data (no re-login)">&#8635;</button>
     <div id="user-badge" class="user-badge" style="display:none" onclick="openM('m-pin')">👤 <span id="user-badge-name"></span></div>
     <button id="lock-btn" class="lock-badge" onclick="handleLockClick()">&#128274; View only</button>
     <button class="lock-badge" onclick="toggleAI()" id="ai-btn" style="display:none">&#10022; AI</button>
@@ -659,6 +661,7 @@ tbody tr:last-child td{border-bottom:none}
       <div class="fld"><label>Confirm new PIN</label><input id="pin-confirm" type="password" inputmode="numeric" maxlength="4" placeholder="Confirm PIN" style="font-family:var(--mono);letter-spacing:.1em"/></div>
       <div id="pin-change-err" style="font-size:12px;color:var(--danger);min-height:18px;margin-bottom:.5rem"></div>
       <button class="btn pri" style="width:100%" onclick="doChangePin()">Update PIN</button>
+      <button class="btn" style="width:100%;margin-top:.5rem" onclick="doLogout()">Log out</button>
     </div>
     <div id="admin-pin-section" style="display:none;border-top:1px solid var(--border);padding-top:1rem">
       <div style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--text3);margin-bottom:.75rem;font-weight:600">⚙ Reset user PIN (Admin)</div>
@@ -1043,7 +1046,7 @@ var tt;
 function toast(msg){var t=document.getElementById("toast");t.textContent=msg;t.style.opacity="1";clearTimeout(tt);tt=setTimeout(function(){t.style.opacity="0";},2500);}
 var aiHistory=[];
 function toggleAI(){var p=document.getElementById("ai-panel");p.classList.toggle("open");if(p.classList.contains("open"))document.getElementById("ai-input").focus();}
-async function sendAI(){var input=document.getElementById("ai-input");var msg=input.value.trim();if(!msg)return;appendAIMsg(msg,"user");input.value="";document.getElementById("ai-send").disabled=true;var t=appendAIMsg("Thinking…","system");try{var res=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"chat",message:msg,history:aiHistory,password:sessionStorage.getItem("wm_ai_pw")||"",userId:currentUser?currentUser.id:null,userRole:currentUser?currentUser.role:null,token:sessionToken})});var data=await res.json();t.remove();if(data.error){appendAIMsg("Error: "+data.error,"system");}else{var ran=Number(data.commandCount)||0;var hasReply=(typeof data.reply==="string"&&data.reply.trim());var reply=hasReply?data.reply:"(The AI sent no reply — it may have run out of steps. Check the Activity log before retrying.)";appendAIMsg(reply,"assistant");var wr=(typeof data.writes==="number")?data.writes:null;var fl=Number(data.failed)||0;if(ran===0)appendAIMsg("⚠ No tools ran — nothing was changed in the app","warn");else if(wr===null)appendAIMsg("⚙ "+ran+" tool call"+(ran===1?"":"s")+" executed","system");else if(wr>0)appendAIMsg("✓ "+wr+" change"+(wr===1?"":"s")+" saved"+(fl?" · "+fl+" failed":"")+" ("+ran+" tool calls)","system");else{var wt=(data.actions||[]).filter(function(a){return a.write;}).length;if(wt>0)appendAIMsg("⚠ "+wt+" change"+(wt===1?"":"s")+" attempted, but 0 were saved"+(fl?" ("+fl+" failed)":""),"warn");else appendAIMsg("🔍 "+ran+" lookup"+(ran===1?"":"s")+" · no changes made","system");}var histReply=reply+"\n\n[System note: this turn ran "+ran+" tool call(s); "+(wr===null?"unknown":wr)+" change(s) were saved"+(fl?", "+fl+" failed":"")+".]";aiHistory.push({role:"user",content:msg});aiHistory.push({role:"assistant",content:histReply});if(aiHistory.length>20)aiHistory=aiHistory.slice(-20);}}catch(e){t.remove();appendAIMsg("Connection error","system");}setTimeout(loadData,300);document.getElementById("ai-send").disabled=false;document.getElementById("ai-input").focus();}
+async function sendAI(){var input=document.getElementById("ai-input");var msg=input.value.trim();if(!msg)return;appendAIMsg(msg,"user");input.value="";document.getElementById("ai-send").disabled=true;var t=appendAIMsg("Thinking…","system");try{var res=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"chat",message:msg,history:aiHistory,password:sessionStorage.getItem("wm_ai_pw")||"",userId:currentUser?currentUser.id:null,userRole:currentUser?currentUser.role:null,token:sessionToken})});var data=await res.json();t.remove();if(data.error){if(/Login required/i.test(data.error))clearSession();appendAIMsg("Error: "+data.error,"system");}else{var ran=Number(data.commandCount)||0;var hasReply=(typeof data.reply==="string"&&data.reply.trim());var reply=hasReply?data.reply:"(The AI sent no reply — it may have run out of steps. Check the Activity log before retrying.)";appendAIMsg(reply,"assistant");var wr=(typeof data.writes==="number")?data.writes:null;var fl=Number(data.failed)||0;if(ran===0)appendAIMsg("⚠ No tools ran — nothing was changed in the app","warn");else if(wr===null)appendAIMsg("⚙ "+ran+" tool call"+(ran===1?"":"s")+" executed","system");else if(wr>0)appendAIMsg("✓ "+wr+" change"+(wr===1?"":"s")+" saved"+(fl?" · "+fl+" failed":"")+" ("+ran+" tool calls)","system");else{var wt=(data.actions||[]).filter(function(a){return a.write;}).length;if(wt>0)appendAIMsg("⚠ "+wt+" change"+(wt===1?"":"s")+" attempted, but 0 were saved"+(fl?" ("+fl+" failed)":""),"warn");else appendAIMsg("🔍 "+ran+" lookup"+(ran===1?"":"s")+" · no changes made","system");}var histReply=reply+"\n\n[System note: this turn ran "+ran+" tool call(s); "+(wr===null?"unknown":wr)+" change(s) were saved"+(fl?", "+fl+" failed":"")+".]";aiHistory.push({role:"user",content:msg});aiHistory.push({role:"assistant",content:histReply});if(aiHistory.length>20)aiHistory=aiHistory.slice(-20);}}catch(e){t.remove();appendAIMsg("Connection error","system");}setTimeout(loadData,300);document.getElementById("ai-send").disabled=false;document.getElementById("ai-input").focus();}
 function appendAIMsg(text,role){var wrap=document.getElementById("ai-messages");var div=document.createElement("div");div.className="ai-msg "+role;if(role==="assistant"&&text.indexOf("**")>-1){String(text).split("**").forEach(function(part,i){if(i%2===1){var b=document.createElement("strong");b.textContent=part;div.appendChild(b);}else div.appendChild(document.createTextNode(part));});}else div.textContent=text;wrap.appendChild(div);wrap.scrollTop=wrap.scrollHeight;return div;}
 var currentUser=null,allUsers=[],pinBuffer="",selectedUsername="",sessionToken="";
 window.pinKey=function(k){if(!selectedUsername){document.getElementById("login-err").textContent="Select a user first";return;}if(pinBuffer.length>=4)return;pinBuffer+=k;updatePinDots();if(pinBuffer.length===4)setTimeout(submitLogin,150);};
@@ -1052,7 +1055,7 @@ window.pinClear=function(){pinBuffer="";updatePinDots();document.getElementById(
 window.selectUser=function(username){selectedUsername=username;pinBuffer="";updatePinDots();document.getElementById("login-err").textContent="";document.querySelectorAll(".user-btn").forEach(function(b){b.classList.toggle("sel",b.getAttribute("data-username")===username);});};
 function updatePinDots(){for(var i=0;i<4;i++){var dot=document.getElementById("pd"+i);if(i<pinBuffer.length){dot.textContent="●";dot.classList.add("filled");}else{dot.textContent="_";dot.classList.remove("filled");}}}
 async function initLogin(){try{var r=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"get_users"})});var data=await r.json();allUsers=data.users||[];var grid=document.getElementById("user-grid");grid.innerHTML=allUsers.map(function(u){var initials=u.display_name.split(" ").map(function(w){return w[0];}).join("").toUpperCase().slice(0,2);var cls=(u.role==="admin"||u.role==="dispatcher")?"admin-btn":"driver-btn";return "<div class='user-btn "+cls+"' data-username='"+u.username+"' onclick='window.selectUser(\""+u.username+"\")'><div class='user-avatar'>"+initials+"</div><div class='user-name'>"+u.display_name+"</div></div>";}).join("");}catch(e){console.error("Could not load users:",e);document.getElementById("login-err").textContent="Error loading users — check connection";}}
-async function submitLogin(){document.getElementById("login-err").textContent="";try{var r=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"login",username:selectedUsername,pin:pinBuffer})});var data=await r.json();if(data.ok){currentUser=data.user;sessionToken=data.token||"";document.getElementById("login-screen").classList.add("hidden");onLoginSuccess();}else{document.getElementById("login-err").textContent="Wrong PIN — try again";pinBuffer="";updatePinDots();}}catch(e){document.getElementById("login-err").textContent="Connection error";pinBuffer="";updatePinDots();}}
+async function submitLogin(){document.getElementById("login-err").textContent="";try{var r=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"login",username:selectedUsername,pin:pinBuffer})});var data=await r.json();if(data.ok){currentUser=data.user;sessionToken=data.token||"";saveSession();document.getElementById("login-screen").classList.add("hidden");onLoginSuccess();}else{document.getElementById("login-err").textContent="Wrong PIN — try again";pinBuffer="";updatePinDots();}}catch(e){document.getElementById("login-err").textContent="Connection error";pinBuffer="";updatePinDots();}}
 function onLoginSuccess(){document.getElementById("user-badge").style.display="inline-flex";document.getElementById("user-badge-name").textContent=currentUser.display_name;sessionStorage.setItem("wm_current_user_id",currentUser.id);sessionStorage.setItem("wm_current_user_role",currentUser.role);if(currentUser.role==="driver"){document.querySelector("main.main").style.display="none";document.getElementById("lock-btn").style.display="none";document.getElementById("ai-btn").style.display="none";document.getElementById("driver-view").style.display="block";loadDriverDeliveries();}else{document.querySelector("main.main").style.display="block";document.getElementById("lock-btn").style.display="inline-flex";document.getElementById("ai-btn").style.display=currentUser.role==="admin"?"inline-flex":"none";setUnlocked(true);document.getElementById("assign-bar").style.display="flex";var drivers=allUsers.filter(function(u){return u.role==="driver";});var sel=document.getElementById("assign-driver");sel.innerHTML="<option value=''>— No assign (self) —</option>"+drivers.map(function(u){return "<option value='"+u.id+"'>"+u.display_name+"</option>";}).join("");if(currentUser.role==="admin"){var adminSec=document.getElementById("admin-pin-section");if(adminSec)adminSec.style.display="block";var pinSel=document.getElementById("pin-reset-user");if(pinSel)pinSel.innerHTML=allUsers.filter(function(u){return u.id!==currentUser.id;}).map(function(u){return "<option value='"+u.id+"'>"+u.display_name+" ("+u.role+")</option>";}).join("");}loadData();}}
 async function loadDriverDeliveries(){var wrap=document.getElementById("driver-view");wrap.innerHTML="<div style='font-family:var(--mono);font-size:13px;color:var(--accent);margin-bottom:1rem'>📦 "+currentUser.display_name+" · Entregas del día</div><div id='driver-deliveries'><div class='empty'>Cargando...</div></div>";try{var r=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"get_driver_dispatches",driverId:currentUser.id,token:sessionToken})});var data=await r.json();var dispatches=data.dispatches||[];var dw=document.getElementById("driver-deliveries");if(!dispatches.length){dw.innerHTML="<div class='empty'>No hay entregas asignadas para hoy</div>";return;}dw.innerHTML=dispatches.map(function(d){var serials=[];try{serials=JSON.parse(d.serials);}catch(e){}var btn=d.status!=="signed"?"<button class='btn pri sm' style='width:100%;margin-top:.75rem' onclick='alert(\"Firma pendiente — próximamente\")'>✍ Capturar firma</button>":"";return "<div class='delivery-card'><div class='dc-case'>"+esc(d.case_ref)+"</div><div class='dc-serials'>"+serials.map(esc).join("<br>")+"</div><span class='dc-status "+(d.status==="signed"?"signed":"pending")+"'>"+(d.status==="signed"?"✓ Firmado":"Pendiente")+"</span>"+btn+"</div>";}).join("");}catch(e){var dw2=document.getElementById("driver-deliveries");if(dw2)dw2.innerHTML="<div class='empty'>Error cargando entregas</div>";}}
 async function doChangePin(){var current=document.getElementById("pin-current").value;var newPin=document.getElementById("pin-new").value;var confirm=document.getElementById("pin-confirm").value;var err=document.getElementById("pin-change-err");if(!current||!newPin){err.textContent="Fill in all fields";return;}if(newPin!==confirm){err.textContent="PINs do not match";return;}if(!/^\d{4}$/.test(newPin)){err.textContent="PIN must be exactly 4 digits";return;}try{var r=await fetch("/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"change_pin",userId:currentUser.id,currentPin:current,newPin:newPin,token:sessionToken})});var data=await r.json();if(data.ok){closeM("m-pin");document.getElementById("pin-current").value="";document.getElementById("pin-new").value="";document.getElementById("pin-confirm").value="";err.textContent="";toast("✓ PIN updated");}else{err.textContent=data.error||"Error";}}catch(e){err.textContent="Connection error";}}
@@ -1218,8 +1221,46 @@ function showCaseLookup(caseRef){
   wrap.innerHTML=html;
 }
 
+// ══════════════════════════════════════════════════════════════
+// v4.1 — session survives F5, manual + automatic refresh (no re-login)
+// The session token lives in sessionStorage (per tab; gone when the tab is closed)
+// and is dropped after 11h (the server's token lasts 12h) or on "Log out".
+// ══════════════════════════════════════════════════════════════
+var WM_SESS_KEY="wm_sess",REFRESH_MS=60000,_lastRefresh=Date.now();
+function saveSession(){try{sessionStorage.setItem(WM_SESS_KEY,JSON.stringify({user:currentUser,token:sessionToken,exp:Date.now()+11*3600*1000}));}catch(e){}}
+function clearSession(){try{sessionStorage.removeItem(WM_SESS_KEY);}catch(e){}}
+function doLogout(){clearSession();try{sessionStorage.removeItem(SESSION_KEY);sessionStorage.removeItem("wm_ai_pw");}catch(e){}location.reload();}
+function tryRestoreSession(){
+  try{
+    var raw=sessionStorage.getItem(WM_SESS_KEY);if(!raw)return;
+    var o=JSON.parse(raw);
+    if(!o||!o.user||!o.token||!o.exp||o.exp<Date.now()){clearSession();return;}
+    currentUser=o.user;sessionToken=o.token;
+    document.getElementById("login-screen").classList.add("hidden");
+    onLoginSuccess();
+  }catch(e){clearSession();}
+}
+function doRefresh(){
+  if(!currentUser)return;
+  if(document.getElementById("sync-dot").className==="syncing")return;
+  _lastRefresh=Date.now();
+  if(currentUser.role==="driver"){if(typeof loadDriverDeliveries==="function")loadDriverDeliveries();return;}
+  loadData();
+}
+function manualRefresh(){doRefresh();toast("↻ Refreshing…");}
+function autoRefreshOk(){
+  if(!currentUser||document.visibilityState!=="visible")return false;
+  if(document.querySelector(".mbg.open"))return false;
+  var a=document.activeElement,t=a&&a.tagName;
+  if(t==="INPUT"||t==="TEXTAREA"||t==="SELECT")return false;
+  if(typeof _dispatching!=="undefined"&&_dispatching)return false;
+  return true;
+}
+setInterval(function(){if(autoRefreshOk())doRefresh();},REFRESH_MS);
+document.addEventListener("visibilitychange",function(){if(document.visibilityState==="visible"&&Date.now()-_lastRefresh>30000&&autoRefreshOk())doRefresh();});
+
 updateLockUI();
-initLogin();
+initLogin().then(tryRestoreSession);
 </script>
 </body>
 </html>
