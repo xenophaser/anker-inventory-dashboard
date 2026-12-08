@@ -1,5 +1,6 @@
 // Cron endpoint — checks low stock and emails alert via Resend
-// Triggered by Vercel Cron every 12 hours (see vercel.json)
+// Triggered by Vercel Cron once a day (see vercel.json)
+// v4.1: counts UNITS (sum of quantity), so bulk / no-serial items (one row with quantity N) are measured correctly
 
 export default async function handler(req, res) {
   const SB_URL = "https://sxwtqrxpqonyqkalcyuj.supabase.co";
@@ -18,22 +19,25 @@ export default async function handler(req, res) {
   };
 
   try {
-    // Fetch full inventory (paginated, in case >3000 rows)
+    // Fetch full inventory, 1000 rows per page (works whatever max-rows Supabase is set to)
     let allRows = [], offset = 0;
     while (true) {
-      const r = await fetch(`${SB_URL}/rest/v1/inventory?select=sku,sku_code,status&limit=3000&offset=${offset}`, { headers: SB_HEADERS });
+      const r = await fetch(`${SB_URL}/rest/v1/inventory?select=sku,sku_code,status,quantity&order=id.asc&limit=1000&offset=${offset}`, { headers: SB_HEADERS });
       const rows = await r.json();
+      if (!r.ok || !Array.isArray(rows)) return res.status(500).json({ error: 'Inventory query failed', status: r.status });
       allRows = allRows.concat(rows);
-      if (rows.length < 3000) break;
-      offset += 3000;
+      if (rows.length < 1000) break;
+      offset += 1000;
+      if (offset > 50000) break;
     }
 
-    // Group by model
+    // Group by model, in units (a bulk row holds `quantity` units; serialized rows count 1)
     const models = {};
     for (const row of allRows) {
+      const u = (row.quantity === null || row.quantity === undefined) ? 1 : (Number(row.quantity) || 0);
       if (!models[row.sku]) models[row.sku] = { skuCode: row.sku_code || '', total: 0, inStock: 0 };
-      models[row.sku].total++;
-      if (row.status === 'in-stock') models[row.sku].inStock++;
+      models[row.sku].total += u;
+      if (row.status === 'in-stock') models[row.sku].inStock += u;
     }
 
     // Apply rule: Total >= 25 AND inStock <= 20
@@ -69,7 +73,7 @@ export default async function handler(req, res) {
           </thead>
           <tbody>${rowsHtml}</tbody>
         </table>
-        <p style="color:#999;font-size:12px;margin-top:16px;">Anker Inventory App — Chequeo automático cada 12 horas</p>
+        <p style="color:#999;font-size:12px;margin-top:16px;">Anker Inventory App — Chequeo automático diario</p>
       </div>`;
 
     const emailRes = await fetch('https://api.resend.com/emails', {
