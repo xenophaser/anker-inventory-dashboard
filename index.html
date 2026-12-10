@@ -14,6 +14,7 @@
     - Supabase key: now the sb_publishable_ key (legacy eyJ anon key retires early 2027); Authorization header only sent for legacy keys
     - Session survives F5 (sessionStorage, 11h), ↻ refresh button, auto-refresh every 60s when idle, Log out button in Account
     - Bulk / no-serial items now come from the database flag inventory.is_bulk (single source of truth); NO_SERIAL_SKUS list removed
+    - Bulk quantity safety: dispatch and manual edit use the live DB quantity with a compare-and-swap (no more lost updates from a stale screen); manual quantity edits are logged (old → new, who)
     - Server (api/auth.js): PIN change verified against the DB, AI step limit 8, honest failures, writes count
     - PIN change: input limited to 4 digits (login keypad accepts only 4), clearer errors
 
@@ -888,15 +889,42 @@ function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").repl
 function go(t){var tabs=["dispatch","inventory","rma","log"];document.querySelectorAll(".tab").forEach(function(b,i){b.classList.toggle("active",tabs[i]===t);});document.querySelectorAll(".sec").forEach(function(s){s.classList.remove("active");});document.getElementById("sec-"+t).classList.add("active");if(t==="inventory")renderInv();}
 function setDrill(el){drillSku=el.getAttribute("data-sku");drillSort="";renderInv();}
 function guardRet(el){var s=el.getAttribute("data-serial");guardAction(function(){document.getElementById("rma-sn").value=s;openM("m-rma");});}
-function openEditQty(skuCode, currentQty){
+// v4.1: bulk quantities are always read from / compared against the DATABASE value, never the on-screen one
+async function sbGetQty(serial){
+  var r=await fetch(SB_URL+"/rest/v1/inventory?serial=eq."+encodeURIComponent(serial)+"&select=quantity",{headers:HEADERS});
+  if(!r.ok)throw new Error("could not read quantity ("+r.status+")");
+  var rows=await r.json();
+  if(!rows.length)throw new Error("row not found");
+  return Number(rows[0].quantity)||0;
+}
+// compare-and-swap: writes compute(current) only if the row still holds `current`; retries if someone else changed it meanwhile
+async function sbAdjustQty(serial,compute,now){
+  for(var attempt=0;attempt<4;attempt++){
+    var cur=await sbGetQty(serial);
+    var next=compute(cur);
+    var rows=await sbPatchRows("inventory","serial=eq."+encodeURIComponent(serial)+"&quantity=eq."+cur,{quantity:next,updated_at:now});
+    if(rows&&rows.length)return{before:cur,after:next};
+  }
+  throw new Error("quantity kept changing, try again");
+}
+async function openEditQty(skuCode, currentQty){
   var item=noSerialItems.find(function(i){return i.skuCode===skuCode;});
   if(!item)return;
-  var newQty=prompt(item.sku+"\nCurrent quantity: "+currentQty+"\n\nEnter new quantity:",currentQty);
+  var dbQty;
+  try{dbQty=await sbGetQty(item.serial);}catch(e){toast("Could not read the current quantity: "+e.message);return;}
+  var newQty=prompt(item.sku+"\nCurrent quantity (live): "+dbQty+"\n\nEnter new quantity:",dbQty);
   if(newQty===null)return;
   newQty=parseInt(newQty);
   if(isNaN(newQty)||newQty<0){toast("Invalid quantity");return;}
-  sbPatch("inventory","serial=eq."+encodeURIComponent(item.serial),{quantity:newQty,updated_at:new Date().toISOString()})
-  .then(function(){toast("✓ Quantity updated to "+newQty);loadData();});
+  if(newQty===dbQty){toast("No change");return;}
+  var now=new Date().toISOString();
+  try{
+    var rows=await sbPatchRows("inventory","serial=eq."+encodeURIComponent(item.serial)+"&quantity=eq."+dbQty,{quantity:newQty,updated_at:now});
+    if(!rows||!rows.length){toast("Quantity changed in the meantime — refreshed, please try again");loadData();return;}
+    await sbPost("activity_log",{msg:"Quantity adjusted (manual): "+item.sku+(item.sku.indexOf(item.skuCode)>=0?"":" ("+item.skuCode+")")+" "+dbQty+" → "+newQty+(currentUser?" by "+currentUser.display_name:""),type:"correction",ts:now});
+    toast("✓ Quantity updated to "+newQty);
+  }catch(e){toast("Update failed: "+e.message);}
+  loadData();
 }
 function openEdit(sku,skuCode){document.getElementById("edit-orig-name").value=sku;document.getElementById("edit-name").value=sku;document.getElementById("edit-sku").value=skuCode;openM("m-edit");}
 function doEdit(){var orig=document.getElementById("edit-orig-name").value;var name=document.getElementById("edit-name").value.trim();var sku=document.getElementById("edit-sku").value.trim();if(!name&&!sku){toast("Enter a model name or SKU");return;}var now=new Date().toISOString();Promise.all([sbPatch("inventory","sku=eq."+encodeURIComponent(orig),{sku:name||sku,sku_code:sku,updated_at:now}),sbPost("activity_log",{msg:"Edited model: "+orig+" → "+(name||sku),ts:now})]).then(function(){closeM("m-edit");toast("Model updated ✓");loadData();});}
@@ -976,22 +1004,26 @@ async function execDispatch(){
     }));
     var okSerials=results.filter(function(r){return r.changed;}).map(function(r){return r.serial;});
     var skipped=results.filter(function(r){return !r.changed;}).map(function(r){return r.serial;});
-    var nsDone=[];
+    var nsDone=[],nsFailed=[];
     for(var i=0;i<tdNS.length;i++){
       var q=tdNS[i];
       var item=noSerialItems.find(function(x){return x.skuCode===q.skuCode;});
       if(!item)continue;
-      var newQty=Math.max(0,item.quantity-q.qty);
-      await sbPatchRows("inventory","serial=eq."+encodeURIComponent(item.serial),{quantity:newQty,updated_at:now});
-      nsDone.push(q);
+      // v4.1: subtract from the quantity stored in the DATABASE (not the on-screen one) and only if nobody changed it meanwhile
+      try{
+        var qr=await sbAdjustQty(item.serial,function(cur){return Math.max(0,cur-q.qty);},now);
+        if(qr.before<q.qty)q.shortNote=" (only "+qr.before+" in stock)";
+        nsDone.push(q);
+      }catch(e){nsFailed.push(q.sku+": "+e.message);}
     }
-    var nsList=nsDone.map(function(q){return q.sku.replace("Anker SOLIX ","").replace("Anker ","")+" x"+q.qty;});
+    var nsList=nsDone.map(function(q){return q.sku.replace("Anker SOLIX ","").replace("Anker ","")+" x"+q.qty+(q.shortNote||"");});
     var allItems=[].concat(okSerials,nsList);
     if(allItems.length){
       var msg="Dispatched "+allItems.length+" item(s)"+(ref?" ["+ref+"]":"")+": "+allItems.join(", ");
       await sbPost("activity_log",{msg:msg,type:"dispatch",ts:now});
     }
     if(skipped.length)await sbPost("activity_log",{msg:"Already dispatched (skipped): "+skipped.join(", "),ts:now});
+    if(nsFailed.length){await sbPost("activity_log",{msg:"Bulk dispatch NOT applied: "+nsFailed.join("; "),type:"correction",ts:now});toast("⚠ Not applied: "+nsFailed.join("; "));}
     if(nf.length)await sbPost("activity_log",{msg:"Not found (skipped): "+nf.map(function(q){return q.serial;}).join(", "),ts:now});
     document.getElementById("ref").value="";
     toast(allItems.length?(allItems.length+" item(s) dispatched"+(skipped.length?" · "+skipped.length+" already dispatched, skipped":"")):"Nothing dispatched — already dispatched: "+skipped.join(", "));
